@@ -1,4 +1,4 @@
-//! M20a — the grounding benchmark (`plan/auto_grounding.md`).
+//! M20a — the grounding benchmark.
 //!
 //! Element grounding is the autopilot's remaining failure: the model forms the
 //! right intent and picks the wrong uid. Every traced failure looked like
@@ -173,7 +173,7 @@ pub fn evaluate(ranker: &dyn CandidateRanker, cases: &[GroundingCase]) -> Ground
     }
 }
 
-/// Renders the table that goes into `plan/auto_grounding.md`, so a milestone
+/// Renders the metrics table, so a milestone
 /// is reported with the numbers it actually produced rather than a summary of
 /// what changed.
 pub fn render_report(metrics: &GroundingMetrics) -> String {

@@ -12,11 +12,16 @@
 
 # Never commit local configuration, credentials, captures, or clipboard data
 config.toml
+credentials.json
+.env
+.env.*
 *.pem
 *.key
 *.png
 *.jpg
 *.jpeg
+*.gguf
+*.safetensors
 dist/
 
 # Multi-agent sync and local notes
