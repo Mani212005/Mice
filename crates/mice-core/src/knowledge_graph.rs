@@ -474,6 +474,29 @@ mod tests {
     }
 
     #[test]
+    fn seed_graph_queries_average_under_one_millisecond() {
+        let graph = KnowledgeGraph::new();
+        let queries = ["Aadhaar", "PAN", "Swiggy", "Government of India"];
+        for query in queries {
+            assert!(
+                !graph.query(query).is_empty(),
+                "missing fixture for {query}"
+            );
+        }
+
+        let iterations = 1_000;
+        let started = std::time::Instant::now();
+        for query in queries.into_iter().cycle().take(iterations) {
+            std::hint::black_box(graph.query(query));
+        }
+        let average = started.elapsed() / iterations as u32;
+        assert!(
+            average < std::time::Duration::from_millis(1),
+            "average seed graph query took {average:?}"
+        );
+    }
+
+    #[test]
     fn test_concurrent_query_load_and_metadata_extraction() {
         let graph = Arc::new(KnowledgeGraph::new());
         let mut handles = Vec::new();

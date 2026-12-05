@@ -2472,8 +2472,7 @@ fn autopilot_axi(
 
     // Reduce CAPTCHA/anti-bot triggers via a persistent Chrome profile:
     // cookies/session state survive across runs, so MICE looks like a
-    // returning user rather than a fresh session every time (plan/auto.md
-    // 2.6). This used to force CHROME_DEVTOOLS_AXI_AUTO_CONNECT=1, but that
+    // returning user rather than a fresh session every time. This used to force CHROME_DEVTOOLS_AXI_AUTO_CONNECT=1, but that
     // only *attaches* to a Chrome window the person already has running
     // with `chrome://inspect/#remote-debugging` manually enabled (Chrome
     // 144+) — with nothing to attach to, it fails outright with no
@@ -3510,8 +3509,8 @@ pub enum SiteStatus {
 
 /// One site's result from a multi-site job, written by that site's own
 /// `mice autopilot` subprocess to its own file — never returned through
-/// any model's context, per the MACU-style "external scratchpad" pattern
-/// (plan/auto_intelligence.md §2.3). One file per site, mirroring the
+/// any model's context, per the MACU-style "external scratchpad" pattern.
+/// One file per site, mirroring the
 /// existing file-per-recipe convention, rather than a single shared
 /// append-only log multiple processes would need to coordinate writes to.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3973,7 +3972,7 @@ impl AxiActionRecovery {
 
 /// A bounded window of recent, uid-free history entries plus a running
 /// summary of anything older — structured state instead of a growing raw
-/// transcript, per the AgentProg finding (plan/auto_intelligence.md §2.2)
+/// transcript, per the AgentProg finding
 /// that unbounded history "incurs substantial context overhead" over a
 /// long-running task. Behaves exactly like a plain history log until
 /// `recent` exceeds `window`; only then does compaction fire.
@@ -11052,6 +11051,21 @@ mod mcp_protocol_tests {
                 .unwrap()
                 .contains("Unknown method: invalid/rpc/method")
         );
+    }
+
+    #[test]
+    fn test_mcp_falsy_request_ids_round_trip() {
+        let config = mice_core::Config::default();
+        let mut session = McpSession::default();
+
+        for id in [json!(0), json!(""), Value::Null] {
+            let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}).to_string();
+            let response = process_mcp_line(&config, &mut session, &line)
+                .expect("falsy ids are still requests");
+            assert_eq!(response["id"], id);
+            assert!(response.get("error").is_none(), "{response}");
+            assert!(response["result"]["tools"].is_array());
+        }
     }
 }
 

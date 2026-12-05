@@ -1,0 +1,43 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Fetch locked dependencies
+        run: cargo +stable fetch --locked
+      - name: Check repository boundaries
+        run: |
+          tracked_ignored=$(git ls-files -ci --exclude-per-directory=.gitignore)
+          if [[ -n "$tracked_ignored" ]]; then
+            printf 'Ignored files are tracked:\n%s\n' "$tracked_ignored" >&2
+            exit 1
+          fi
+
+          core_dependencies=$(cargo +stable tree --locked --offline -p mice-core --prefix none)
+          if grep -E '^(mice-cli|crossterm|ratatui) ' <<< "$core_dependencies"; then
+            printf 'mice-core depends on terminal frontend code.\n' >&2
+            exit 1
+          fi
+      - name: Check formatting
+        run: cargo +stable fmt --all --check
+      - name: Lint workspace
+        run: cargo +stable clippy --locked --offline --workspace --all-targets -- -D warnings
+      - name: Test workspace with loopback only
+        run: |
+          sudo ip netns add mice-tests
+          trap 'sudo ip netns delete mice-tests' EXIT
+          sudo ip -n mice-tests link set lo up
+          sudo ip netns exec mice-tests sudo -u "$(id -un)" -H env "PATH=$PATH" \
+            cargo +stable test --locked --offline --workspace
