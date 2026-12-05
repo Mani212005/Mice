@@ -72,18 +72,23 @@ pub struct SemanticFinder {
 
 impl Default for SemanticFinder {
     fn default() -> Self {
-        let mut finder = Self {
-            documents: HashMap::new(),
-            inverted_index: HashMap::new(),
-        };
-        finder.seed_common_system_documents();
-        finder
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/manijoshi".into());
+        Self::with_home_path(Path::new(&home))
     }
 }
 
 impl SemanticFinder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn with_home_path(home_path: &Path) -> Self {
+        let mut finder = Self {
+            documents: HashMap::new(),
+            inverted_index: HashMap::new(),
+        };
+        finder.seed_common_system_documents(home_path);
+        finder
     }
 
     /// Add or update a document record in the local semantic index.
@@ -286,10 +291,7 @@ impl SemanticFinder {
             .collect()
     }
 
-    fn seed_common_system_documents(&mut self) {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/manijoshi".into());
-        let home_path = Path::new(&home);
-
+    fn seed_common_system_documents(&mut self, home_path: &Path) {
         self.index_document(DocumentRecord {
             id: "doc_aadhaar".into(),
             name: "Aadhaar_Card_Verified.pdf".into(),
@@ -478,9 +480,32 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    struct TempHome(PathBuf);
+
+    impl TempHome {
+        fn new(label: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("mice_finder_{label}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp finder home");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn test_aadhaar_query_resolution() {
-        let finder = SemanticFinder::new();
+        let home = TempHome::new("aadhaar");
+        let finder = SemanticFinder::with_home_path(home.path());
         let results = finder.search("get my Aadhaar card");
         assert!(!results.is_empty());
         assert_eq!(results[0].id, "doc_aadhaar");
@@ -489,7 +514,8 @@ mod tests {
 
     #[test]
     fn test_receipt_query_resolution() {
-        let finder = SemanticFinder::new();
+        let home = TempHome::new("receipt");
+        let finder = SemanticFinder::with_home_path(home.path());
         let results = finder.search("electricity bill");
         assert!(!results.is_empty());
         assert_eq!(results[0].id, "doc_elec_bill");
@@ -498,14 +524,24 @@ mod tests {
 
     #[test]
     fn test_recent_documents() {
-        let finder = SemanticFinder::new();
+        let home = TempHome::new("recent");
+        let finder = SemanticFinder::with_home_path(home.path());
         let recents = finder.get_recent_documents(3);
         assert_eq!(recents.len(), 3);
     }
 
     #[test]
     fn test_complex_multi_token_search_phrases() {
-        let finder = SemanticFinder::new();
+        let home = TempHome::new("complex");
+        let essentials_dir = home.path().join("Documents/Mani-Essentials");
+        std::fs::create_dir_all(&essentials_dir).expect("create essentials fixture dir");
+        std::fs::write(
+            essentials_dir.join("12th_Report_Card_Marksheet.pdf"),
+            b"fixture",
+        )
+        .expect("write 12th marksheet fixture");
+
+        let finder = SemanticFinder::with_home_path(home.path());
 
         // 1. Conversational Aadhaar query with punctuation and filler words
         let q1 =
@@ -568,7 +604,8 @@ mod tests {
 
     #[test]
     fn test_semantic_finder_sub_millisecond_benchmark() {
-        let finder = SemanticFinder::new();
+        let home = TempHome::new("benchmark");
+        let finder = SemanticFinder::with_home_path(home.path());
         let queries = [
             "get my Aadhaar card",
             "electricity utility power bill statement July 340 kWh",
