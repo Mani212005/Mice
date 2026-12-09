@@ -8,15 +8,29 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request supersedes the older run. Every push to
+# main has its own group, so no merge ever loses its run.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  # Debug info is never read in CI; omitting it shortens compiles and keeps the
+  # cache small. Panic messages keep their file and line numbers.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - name: Fetch locked dependencies
-        run: cargo +stable fetch --locked
+        with:
+          # A pull request checks out its merge commit, whose first parent is
+          # the base tip, so two commits are enough to list what it changes.
+          fetch-depth: 2
       - name: Check repository boundaries
         run: |
           tracked_ignored=$(git ls-files -ci --exclude-per-directory=.gitignore)
@@ -24,20 +38,74 @@ jobs:
             printf 'Ignored files are tracked:\n%s\n' "$tracked_ignored" >&2
             exit 1
           fi
-
+      - name: Decide whether Rust checks apply
+        id: scope
+        run: |
+          # Always run everything on main. A pull request that touches only
+          # documentation, design pages or the browser extension cannot change
+          # what the Rust workspace builds or tests.
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rust_changes=$(git diff --name-only HEAD^1 HEAD | grep -Ev '^(\.lavish/|browser-ext/)|\.md$' || true)
+          if [[ -n "$rust_changes" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "No Rust-relevant files changed; skipping Rust checks."
+          fi
+      - name: Install Rust
+        if: steps.scope.outputs.rust == 'true'
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Restore cargo and build cache
+        id: cache
+        if: steps.scope.outputs.rust == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-${{ runner.os }}-
+      - name: Fetch locked dependencies
+        if: steps.scope.outputs.rust == 'true'
+        run: cargo +stable fetch --locked
+      - name: Check core crate dependencies
+        if: steps.scope.outputs.rust == 'true'
+        run: |
           core_dependencies=$(cargo +stable tree --locked --offline -p mice-core --prefix none)
           if grep -E '^(mice-cli|crossterm|ratatui) ' <<< "$core_dependencies"; then
             printf 'mice-core depends on terminal frontend code.\n' >&2
             exit 1
           fi
       - name: Check formatting
+        if: steps.scope.outputs.rust == 'true'
         run: cargo +stable fmt --all --check
       - name: Lint workspace
+        if: steps.scope.outputs.rust == 'true'
         run: cargo +stable clippy --locked --offline --workspace --all-targets -- -D warnings
       - name: Test workspace with loopback only
+        if: steps.scope.outputs.rust == 'true'
         run: |
           sudo ip netns add mice-tests
           trap 'sudo ip netns delete mice-tests' EXIT
           sudo ip -n mice-tests link set lo up
           sudo ip netns exec mice-tests sudo -u "$(id -un)" -H env "PATH=$PATH" \
             cargo +stable test --locked --offline --workspace
+      # Only main writes the cache; pull requests read it. That keeps one warm,
+      # trusted cache instead of one per branch.
+      - name: Save cargo and build cache
+        if: github.event_name == 'push' && steps.scope.outputs.rust == 'true' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
