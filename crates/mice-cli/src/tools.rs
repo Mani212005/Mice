@@ -92,8 +92,11 @@ pub struct ModelSnapshot<'a>(pub &'a BrowserSnapshot);
 /// written to MICE's artifact cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserSnapshot {
-    targets: HashMap<String, BrowserTarget>,
-    target_order: Vec<String>,
+    /// Targets in document order, each beside its uid. Walks over neighbouring
+    /// targets are plain slice scans; only lookups by uid go through `index`.
+    entries: Vec<(String, BrowserTarget)>,
+    /// uid -> position in `entries`.
+    index: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +118,8 @@ struct BrowserTarget {
 
 impl BrowserSnapshot {
     pub fn from_axi_output(output: &str) -> Self {
-        let mut targets = HashMap::new();
-        let mut target_order = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut entries: Vec<(String, BrowserTarget)> = Vec::new();
         // Quote state spans physical lines: an accessible label is
         // page-controlled text and may legally contain a newline. Stripping
         // each line independently would reopen structural parsing mid-label.
@@ -153,60 +156,62 @@ impl BrowserSnapshot {
                     } else {
                         quoted_context.join("\n")
                     };
-                    if !targets.contains_key(uid) {
-                        target_order.push(uid.into());
+                    if !index.contains_key(uid) {
+                        index.insert(uid.into(), entries.len());
+                        entries.push((
+                            uid.into(),
+                            BrowserTarget {
+                                context,
+                                depth: line.len() - line.trim_start().len(),
+                                // A real snapshot line is `uid=<id> <role> "<label>"
+                                // [attrs...]` (uid first, confirmed against live
+                                // chrome-devtools-axi output) - taking the line's
+                                // first token unconditionally previously stored the
+                                // literal `uid=...` marker as "role" on every
+                                // target. Skip any uid= token(s) and take the first
+                                // real one instead; this is also correct for a
+                                // role-first line, so it covers both orderings.
+                                role: structural
+                                    .split_whitespace()
+                                    .find(|token| !token.starts_with("uid="))
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase(),
+                                input_type: snapshot_attribute(structural, "type"),
+                                autocomplete: snapshot_attribute(structural, "autocomplete"),
+                                form_state: snapshot_attribute(structural, "form"),
+                                // Unlike the other attributes above, `value=` is
+                                // itself double-quoted and can legitimately
+                                // contain spaces/mixed case ("James Webb Space
+                                // Telescope") - snapshot_attribute's
+                                // whitespace-splitting would truncate it to one
+                                // lowercased word, and `structural` has already
+                                // had quoted spans blanked out by
+                                // strip_quoted_spans (correct for treating a
+                                // page-controlled *label* as untrusted, but this
+                                // is a real structural attribute that happens to
+                                // reuse the quote character) - read it from the
+                                // raw `line` with its own quote-aware extraction.
+                                value: snapshot_quoted_value(line, "value"),
+                            },
+                        ));
                     }
-                    targets.entry(uid.into()).or_insert_with(|| BrowserTarget {
-                        context,
-                        depth: line.len() - line.trim_start().len(),
-                        // A real snapshot line is `uid=<id> <role> "<label>"
-                        // [attrs...]` (uid first, confirmed against live
-                        // chrome-devtools-axi output) - taking the line's
-                        // first token unconditionally previously stored the
-                        // literal `uid=...` marker as "role" on every
-                        // target. Skip any uid= token(s) and take the first
-                        // real one instead; this is also correct for a
-                        // role-first line, so it covers both orderings.
-                        role: structural
-                            .split_whitespace()
-                            .find(|token| !token.starts_with("uid="))
-                            .unwrap_or_default()
-                            .to_ascii_lowercase(),
-                        input_type: snapshot_attribute(structural, "type"),
-                        autocomplete: snapshot_attribute(structural, "autocomplete"),
-                        form_state: snapshot_attribute(structural, "form"),
-                        // Unlike the other attributes above, `value=` is
-                        // itself double-quoted and can legitimately
-                        // contain spaces/mixed case ("James Webb Space
-                        // Telescope") - snapshot_attribute's
-                        // whitespace-splitting would truncate it to one
-                        // lowercased word, and `structural` has already
-                        // had quoted spans blanked out by
-                        // strip_quoted_spans (correct for treating a
-                        // page-controlled *label* as untrusted, but this
-                        // is a real structural attribute that happens to
-                        // reuse the quote character) - read it from the
-                        // raw `line` with its own quote-aware extraction.
-                        value: snapshot_quoted_value(line, "value"),
-                    });
                 }
             }
             if !in_quote {
                 quoted_context.clear();
             }
         }
-        Self {
-            targets,
-            target_order,
-        }
+        Self { entries, index }
     }
 
     fn target(&self, uid: &str) -> Option<&BrowserTarget> {
-        self.targets.get(uid)
+        self.index
+            .get(uid)
+            .map(|&position| &self.entries[position].1)
     }
 
     pub fn raw_context_of(&self, uid: &str) -> Option<String> {
-        self.targets.get(uid).map(|t| t.context.clone())
+        self.target(uid).map(|t| t.context.clone())
     }
 
     /// Whether a uid resolves in this snapshot at all. Used to catch a
@@ -214,15 +219,15 @@ impl BrowserSnapshot {
     /// snapshot it was decided against (a copy/paste slip or a hallucinated
     /// uid) before spending a person's attention on confirming it.
     pub fn has_target(&self, uid: &str) -> bool {
-        self.targets.contains_key(uid)
+        self.index.contains_key(uid)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.targets.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn is_captcha(&self) -> bool {
-        self.targets.values().any(|target| {
+        self.entries.iter().any(|(_, target)| {
             let label = target.context.to_ascii_lowercase();
             label.contains("recaptcha")
                 || label.contains("hcaptcha")
@@ -240,13 +245,12 @@ impl BrowserSnapshot {
         let role = target.role.clone();
         let label = accessible_label(&target.context);
 
-        let occurrence = self
-            .target_order
+        // Ordinal among earlier targets sharing this role and label.
+        let own_position = *self.index.get(uid)?;
+        let occurrence = self.entries[..own_position]
             .iter()
-            .filter_map(|id| self.target(id))
-            .filter(|t| t.role == role && accessible_label(&t.context) == label)
-            .position(|t| std::ptr::eq(t, target))
-            .unwrap_or(0);
+            .filter(|(_, t)| t.role == role && accessible_label(&t.context) == label)
+            .count();
 
         Some((role, label, occurrence))
     }
@@ -266,40 +270,33 @@ impl BrowserSnapshot {
     /// Includes non-interactive targets on purpose: `StaticText` is where the
     /// describing words live.
     pub fn context_window_of(&self, uid: &str, before: usize, after: usize) -> String {
-        let Some(pos) = self.target_order.iter().position(|id| id == uid) else {
+        let Some(&pos) = self.index.get(uid) else {
             return String::new();
         };
         let start = pos.saturating_sub(before);
-        let end = (pos + after + 1).min(self.target_order.len());
+        let end = (pos + after + 1).min(self.entries.len());
         let mut parts = Vec::new();
-        for id in &self.target_order[start..end] {
+        for (id, target) in &self.entries[start..end] {
             if id == uid {
                 continue;
             }
-            if let Some(target) = self.target(id) {
-                let label = accessible_label(&target.context);
-                if !label.is_empty() {
-                    parts.push(label);
-                }
+            let label = accessible_label(&target.context);
+            if !label.is_empty() {
+                parts.push(label);
             }
         }
         parts.join(" ")
     }
 
     pub fn ancestors_of(&self, uid: &str) -> Vec<(String, String, String)> {
-        let Some(pos) = self.target_order.iter().position(|id| id == uid) else {
+        let Some(&pos) = self.index.get(uid) else {
             return Vec::new();
         };
-        let Some(target_depth) = self.target(uid).map(|target| target.depth) else {
-            return Vec::new();
-        };
+        let target_depth = self.entries[pos].1.depth;
 
         let mut ancestors = Vec::new();
         let mut min_depth = target_depth;
-        for id in self.target_order[..pos].iter().rev() {
-            let Some(candidate) = self.target(id) else {
-                continue;
-            };
+        for (id, candidate) in self.entries[..pos].iter().rev() {
             if candidate.depth < min_depth {
                 min_depth = candidate.depth;
                 ancestors.push((
@@ -338,21 +335,12 @@ impl BrowserSnapshot {
     /// goes through target resolution, the safety checks, and the person's
     /// confirmation.
     pub fn controls_within(&self, container_uid: &str) -> String {
-        let Some(start) = self
-            .target_order
-            .iter()
-            .position(|uid| uid == container_uid)
-        else {
+        let Some(&start) = self.index.get(container_uid) else {
             return String::new();
         };
-        let Some(container_depth) = self.target(container_uid).map(|target| target.depth) else {
-            return String::new();
-        };
+        let container_depth = self.entries[start].1.depth;
         let mut described = Vec::new();
-        for uid in self.target_order.iter().skip(start + 1) {
-            let Some(target) = self.target(uid) else {
-                continue;
-            };
+        for (uid, target) in self.entries.iter().skip(start + 1) {
             if target.depth <= container_depth {
                 break;
             }
@@ -376,15 +364,10 @@ impl BrowserSnapshot {
         occurrence: usize,
     ) -> Option<String> {
         let matches: Vec<&String> = self
-            .target_order
+            .entries
             .iter()
-            .filter(|uid| {
-                if let Some(target) = self.target(uid) {
-                    target.role == role && accessible_label(&target.context) == label
-                } else {
-                    false
-                }
-            })
+            .filter(|(_, target)| target.role == role && accessible_label(&target.context) == label)
+            .map(|(uid, _)| uid)
             .collect();
 
         if matches.is_empty() {
@@ -588,15 +571,14 @@ pub fn is_interactive_role(role: &str) -> bool {
 #[allow(dead_code)]
 pub fn targets_in_document_order(snapshot: &BrowserSnapshot) -> Vec<(String, String, String)> {
     snapshot
-        .target_order
+        .entries
         .iter()
-        .filter_map(|uid| {
-            let target = snapshot.target(uid)?;
-            Some((
+        .map(|(uid, target)| {
+            (
                 uid.clone(),
                 target.role.clone(),
                 accessible_label(&target.context),
-            ))
+            )
         })
         .collect()
 }
@@ -1231,8 +1213,9 @@ enum PageFormContext {
 
 fn page_form_context(snapshot: &BrowserSnapshot) -> PageFormContext {
     let inputs = snapshot
-        .targets
-        .values()
+        .entries
+        .iter()
+        .map(|(_, target)| target)
         .filter(|target| looks_like_input(target))
         .collect::<Vec<_>>();
     if inputs.is_empty() {
