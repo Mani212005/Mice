@@ -56,8 +56,11 @@ jobs:
             echo "No Rust-relevant files changed; skipping Rust checks."
           fi
       - name: Install Rust
+        id: rust
         if: steps.scope.outputs.rust == 'true'
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          echo "version=$(rustc +stable --version | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
       - name: Restore cargo and build cache
         id: cache
         if: steps.scope.outputs.rust == 'true'
@@ -68,10 +71,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-${{ runner.os }}-
+            cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-
       - name: Fetch locked dependencies
         if: steps.scope.outputs.rust == 'true'
         run: cargo +stable fetch --locked
@@ -97,8 +99,9 @@ jobs:
           sudo ip -n mice-tests link set lo up
           sudo ip netns exec mice-tests sudo -u "$(id -un)" -H env "PATH=$PATH" \
             cargo +stable test --locked --offline --workspace
-      # Only main writes the cache; pull requests read it. That keeps one warm,
-      # trusted cache instead of one per branch.
+      # Only main writes the cache, and only when the exact key (rustc version
+      # plus Cargo.lock) was not restored, so the cache does not grow per push.
+      # Pull requests read it, keeping one warm, trusted cache.
       - name: Save cargo and build cache
         if: github.event_name == 'push' && steps.scope.outputs.rust == 'true' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -108,4 +111,4 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
